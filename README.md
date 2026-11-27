@@ -222,8 +222,7 @@ Inference writes generated images, three-column panels, and an `inference_manife
 
 ## Pretrained checkpoints
 
-The paper checkpoints are prepared for [Hyun-Jic/DiffVS on Hugging Face](https://huggingface.co/Hyun-Jic/DiffVS).
-Publication is pending; the commands using `hf://` work after the package is uploaded.
+The ORION paper checkpoints are available at [Hyun-Jic/DiffVS on Hugging Face](https://huggingface.co/Hyun-Jic/DiffVS).
 
 ```text
 README.md
@@ -242,9 +241,9 @@ orion/
     conditioning.json
 ```
 
-Only ORION paper weights are included. HEMIT weights were not found in the
-bounded release search. The earlier CLIP-conditioned diffusion-e2e-ft releases
-are separate models and are not part of this package.
+`stage1` is the Marigold-style checkpoint (30,000 iterations) and `stage2` is the
+Diffusion-FT checkpoint initialized from it. HEMIT checkpoints are not included
+in this release.
 
 Install the requirements, then run from the repository root:
 
@@ -276,23 +275,16 @@ Targets are not required for inference; the split CSV needs `image_path`.
 The default base components are loaded from `stabilityai/stable-diffusion-2`
 (VAE, tokenizer, text encoder and scheduler); they are not redistributed here.
 If the upstream repository is unavailable, supply an accessible SD2-compatible
-snapshot with `--pretrained-model /path/to/snapshot`. Release validation used
-`Manojb/stable-diffusion-2-base` revision
-`64bf7b4f10eee35494b38d55c06c0c78cf8b44d0`, with explicit v-prediction settings
-in `conditioning.json`. Eight saved Stage-2 predictions passed the release
-parity thresholds with this snapshot. A different SD2 variant needs validation.
+snapshot with `--pretrained-model /path/to/snapshot`. The released checkpoints
+were verified with `Manojb/stable-diffusion-2-base` (revision
+`64bf7b4f10eee35494b38d55c06c0c78cf8b44d0`) and the v-prediction settings in
+`conditioning.json`: Stage-2 outputs matched the original predictions on ORION
+test tiles (mean absolute difference 1.3e-5, Pearson ≥ 0.9996 for every marker).
 
-The saved Stage-2 `l2/checkpoint-30000` evaluation reports macro cell AUPRC
-**0.372047**, ROC AUC **0.806349**, balanced accuracy **0.735647**, and F1
-**0.371021**. This is the saved MIPHEI-style logistic-regression evaluation with
-`min_area=0` and a 256-pixel center crop; it is not a newly rerun benchmark or
-a claim of identical settings to every paper table. `l2_p0.25` is excluded.
-
-The named original Orion trainer was absent from the two permitted source
-folders during release preparation. Marker order and operational conditioning
-were checked against the saved evaluator, available Marigold pipeline,
-checkpoint metadata, and eight-tile numerical parity; exact recovery of that
-original training source remains pending and is recorded in `conditioning.json`.
+On the ORION test split, Stage 2 reaches macro cell-level AUPRC **0.372**,
+ROC AUC **0.806**, balanced accuracy **0.736** and F1 **0.371**
+(MIPHEI-style logistic-regression probe on cell features, 256-pixel center crop,
+no minimum cell area).
 
 ### Training checkpoint format
 

@@ -13,7 +13,7 @@ The code trains a marker-wise conditioned Diffusion-FT model for virtual stainin
 
 ![Overview Figure](Figure/overview.png)
 
-DiffVS follows a two-stage training recipe. Stage 1 performs Marigold-style paired latent diffusion training: the denoiser receives the noisy target-stain latent concatenated with the source-image latent, while a learnable marker token specifies the requested marker or stain. Stage 2 applies Diffusion-FT to the Stage-1 checkpoint for efficient one-step virtual staining.
+DiffVS follows a two-stage training recipe. Stage 1 performs Marigold-style paired latent diffusion training; Stage 2 applies Diffusion-FT for efficient one-step virtual staining. The original paper checkpoints use 16-dimensional one-hot projection class embeddings and empty-text cross-attention. The newer training code in this repository uses learnable marker tokens. Inference detects the checkpoint format automatically and retains support for both formats.
 
 ## Repository Structure
 
@@ -220,7 +220,81 @@ bash scripts/infer_hemit_diffusion_ft.sh
 
 Inference writes generated images, three-column panels, and an `inference_manifest.json`.
 
-## Checkpoints
+## Pretrained checkpoints
+
+The paper checkpoints are prepared for [Hyun-Jic/DiffVS on Hugging Face](https://huggingface.co/Hyun-Jic/DiffVS).
+Publication is pending; the commands using `hf://` work after the package is uploaded.
+
+```text
+README.md
+LICENSE
+MANIFEST.json
+orion/
+  stage1/
+    unet/config.json
+    unet/diffusion_pytorch_model.safetensors
+    markers.json
+    conditioning.json
+  stage2/
+    unet/config.json
+    unet/diffusion_pytorch_model.safetensors
+    markers.json
+    conditioning.json
+```
+
+Only ORION paper weights are included. HEMIT weights were not found in the
+bounded release search. The earlier CLIP-conditioned diffusion-e2e-ft releases
+are separate models and are not part of this package.
+
+Install the requirements, then run from the repository root:
+
+```bash
+# Stage 2: deterministic zero-noise prediction at timestep 999.
+PYTHONPATH=src python -m diffvs.infer_diffusion_ft \
+  --dataset orion --dataset-root /path/to/ORIONCRC_dataset_tile_20x \
+  --checkpoint-dir hf://Hyun-Jic/DiffVS/orion/stage2 \
+  --pretrained-model Manojb/stable-diffusion-2-base \
+  --output-dir ./outputs/orion_stage2 --max-rows 8
+
+# Stage 1: 50-step DDIM inference, with Gaussian initial target noise.
+PYTHONPATH=src python -m diffvs.infer_marigold \
+  --dataset orion --dataset-root /path/to/ORIONCRC_dataset_tile_20x \
+  --checkpoint-dir hf://Hyun-Jic/DiffVS/orion/stage1 \
+  --pretrained-model Manojb/stable-diffusion-2-base \
+  --output-dir ./outputs/orion_stage1 --max-rows 2 --num-inference-steps 50
+```
+
+`--checkpoint-dir` also accepts a local stage folder. H&E input is RGB at 20x:
+the original 512-pixel tile is center-cropped to 256 pixels without resizing,
+then normalized as `(RGB - 127.5) / 127.5`. Output `if_tiff/*.tiff` contains
+16 x 256 x 256 float32 values in [0, 1], ordered by `markers.json` (PD-1 is
+excluded). Decoded RGB is averaged before clipping to [-1, 1] and mapping to
+[0, 1]. These are processed mIF intensities, not raw fluorescence measurements.
+Use `--markers CD3e Pan-CK` to request a subset, and `--max-rows -1` for all rows.
+Targets are not required for inference; the split CSV needs `image_path`.
+
+The default base components are loaded from `stabilityai/stable-diffusion-2`
+(VAE, tokenizer, text encoder and scheduler); they are not redistributed here.
+If the upstream repository is unavailable, supply an accessible SD2-compatible
+snapshot with `--pretrained-model /path/to/snapshot`. Release validation used
+`Manojb/stable-diffusion-2-base` revision
+`64bf7b4f10eee35494b38d55c06c0c78cf8b44d0`, with explicit v-prediction settings
+in `conditioning.json`. Eight saved Stage-2 predictions passed the release
+parity thresholds with this snapshot. A different SD2 variant needs validation.
+
+The saved Stage-2 `l2/checkpoint-30000` evaluation reports macro cell AUPRC
+**0.372047**, ROC AUC **0.806349**, balanced accuracy **0.735647**, and F1
+**0.371021**. This is the saved MIPHEI-style logistic-regression evaluation with
+`min_area=0` and a 256-pixel center crop; it is not a newly rerun benchmark or
+a claim of identical settings to every paper table. `l2_p0.25` is excluded.
+
+The named original Orion trainer was absent from the two permitted source
+folders during release preparation. Marker order and operational conditioning
+were checked against the saved evaluator, available Marigold pipeline,
+checkpoint metadata, and eight-tile numerical parity; exact recovery of that
+original training source remains pending and is recorded in `conditioning.json`.
+
+### Training checkpoint format
 
 Training writes checkpoints to `OUTPUT_DIR`:
 
@@ -268,4 +342,18 @@ Please also cite those projects when using their models, code, or training recip
 
 ## License
 
-Please check the licenses of this repository and the referenced pretrained models before commercial use. Dataset access and redistribution are governed by the original dataset providers.
+The DiffVS code and released DiffVS contributions to the paper checkpoints are
+licensed under [Creative Commons Attribution-NonCommercial 4.0 International](LICENSE)
+([CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/)). Attribute the
+authors, identify modifications, and use them for noncommercial purposes.
+
+The Stable Diffusion 2 upstream model remains subject to
+[CreativeML Open RAIL++-M](https://huggingface.co/stabilityai/stable-diffusion-2/blob/main/LICENSE-MODEL),
+including its use restrictions and applicable derivative-model obligations;
+the DiffVS license does not replace those terms. Credit Stability AI and the
+Stable Diffusion authors. Marigold and diffusion-e2e-ft retain their respective
+upstream notices and licenses. Dataset access and redistribution remain governed
+by the [ORION data provider](https://github.com/labsyspharm/orion-crc/blob/main/datarelease-README.md)
+and other original providers. No dataset images or upstream base components are
+included in the release. These models are for research and are not validated
+for clinical diagnosis or treatment decisions.

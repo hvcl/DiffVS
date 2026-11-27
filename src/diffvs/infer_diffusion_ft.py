@@ -14,28 +14,32 @@ from tqdm.auto import tqdm
 try:
     from .datasets import DEFAULT_ORION_MARKERS, build_dataset
     from .modeling import MarkerTokenEncoder
+    from .checkpoints import resolve_checkpoint, is_class_embedding_checkpoint
 except ImportError:
     from datasets import DEFAULT_ORION_MARKERS, build_dataset
     from modeling import MarkerTokenEncoder
+    from checkpoints import resolve_checkpoint, is_class_embedding_checkpoint
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(stage: int = 2) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run marker-wise conditioned Diffusion-FT inference.")
     parser.add_argument("--dataset", choices=["orion", "hemit"], required=True)
-    parser.add_argument("--dataset_root", type=str, required=True)
+    parser.add_argument("--dataset_root", "--dataset-root", type=str, required=True)
     parser.add_argument("--split", type=str, default="test")
     parser.add_argument("--markers", nargs="+", default=None)
     parser.add_argument("--image_size", type=int, default=256)
-    parser.add_argument("--max_rows", type=int, default=32)
-    parser.add_argument("--pretrained_model", type=str, default="stabilityai/stable-diffusion-2-1-base")
-    parser.add_argument("--checkpoint_dir", type=str, required=True)
-    parser.add_argument("--output_dir", type=str, required=True)
+    parser.add_argument("--max_rows", "--max-rows", type=int, default=32)
+    parser.add_argument("--pretrained_model", "--pretrained-model", type=str, default=None)
+    parser.add_argument("--checkpoint_dir", "--checkpoint-dir", type=str, required=True)
+    parser.add_argument("--output_dir", "--output-dir", type=str, required=True)
     parser.add_argument("--batch_size", type=int, default=1)
     parser.add_argument("--num_workers", type=int, default=2)
-    parser.add_argument("--num_inference_steps", type=int, default=1)
+    parser.add_argument("--num_inference_steps", "--num-inference-steps", type=int, default=None)
     parser.add_argument("--eta", type=float, default=0.0)
     parser.add_argument("--seed", type=int, default=7)
-    return parser.parse_args()
+    args = parser.parse_args()
+    args.stage = stage
+    return args
 
 
 def encode_latents(vae: AutoencoderKL, images: torch.Tensor) -> torch.Tensor:
@@ -63,8 +67,20 @@ def make_panel(source: torch.Tensor, target: torch.Tensor, pred: torch.Tensor, p
     panel.save(path)
 
 
-def main() -> None:
-    args = parse_args()
+def main(stage: int = 2) -> None:
+    args = parse_args(stage)
+    args.checkpoint_dir = resolve_checkpoint(args.checkpoint_dir)
+    if is_class_embedding_checkpoint(args.checkpoint_dir):
+        try:
+            from .legacy_inference import run_inference
+        except ImportError:
+            from legacy_inference import run_inference
+        run_inference(args)
+        return
+    if stage == 1:
+        raise ValueError("The Stage-1 entry point supports the released projection-class checkpoints.")
+    args.pretrained_model = args.pretrained_model or "stabilityai/stable-diffusion-2-1-base"
+    args.num_inference_steps = args.num_inference_steps or 1
     torch.manual_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     output_dir = Path(args.output_dir)

@@ -26,6 +26,7 @@ DiffVS/
 scripts/
   generate_hemit_test_split.py       # reproduce the paper HEMIT test-ID selection
   infer_hemit_sliding_window.py      # paper-protocol HEMIT sliding-window inference
+  eval_hemit_metrics.py              # per-marker SSIM / R / PSNR (DAPI, CD3, panCK)
   train_orion_stage1_marigold.sh
     train_orion_stage2_diffusion_ft.sh
     train_hemit_stage1_marigold.sh
@@ -130,12 +131,34 @@ python scripts/infer_hemit_sliding_window.py \
   --output-dir ./outputs/hemit_paper_inference
 ```
 
+### HEMIT channels and metrics
+
+HEMIT label tiles store the three mIHC markers as RGB planes: plane 0 (R) is
+panCK, plane 1 (G) is CD3 and plane 2 (B) is DAPI. Shown as RGB, the label
+therefore displays panCK in red, CD3 in green and DAPI in blue, as in the paper
+figures. DiffVS is trained on the label RGB as stored, so its predictions use
+the same plane order. The per-marker metrics in the paper (SSIM, Pearson R and
+PSNR for DAPI, CD3 and panCK) are computed from the sliding-window predictions:
+
+```bash
+python scripts/eval_hemit_metrics.py \
+  --dataset-root /path/to/HEMIT \
+  --prediction-dir ./outputs/hemit_paper_inference
+```
+
+For each 512x512 window and marker, metrics are computed on uint8 intensities
+and averaged over all windows. SSIM uses skimage with `data_range` set to the
+target channel's max - min, following the HEMIT dataset's evaluation script;
+Pearson R uses the flattened channel; PSNR uses `data_range=255`. The script
+writes per-window values (`hemit_window_metrics.csv`) and a summary in the
+paper column order (`hemit_metrics_summary.json`).
+
 ## Training
 
 The released code mirrors the two-stage procedure in the paper:
 
 1. **Stage 1: Marigold-style training.** Train a paired latent diffusion model conditioned on the source image latent and the marker token.
-2. **Stage 2: Diffusion-FT.** Initialize from the Stage-1 checkpoint, use the fixed one-step denoising timestep, reconstruct the clean latent prediction, and decode it with the frozen VAE. The image-space objective is dataset-specific: `0.5 * L1 + 0.5 * L2` for HEMIT and `L2` for ORION-CRC.
+2. **Stage 2: Diffusion-FT.** Initialize from the Stage-1 checkpoint. As in Diffusion-FT, the target latent slot of the UNet input is filled with zeros and the UNet is evaluated once at the fixed timestep 999; the clean latent prediction is reconstructed from the model output and decoded with the frozen VAE. Training and inference use the same single-step rule (`src/diffvs/single_step.py`), and the timestep is saved with each Stage-2 checkpoint in `stage2_config.json`. The image-space objective is dataset-specific: `0.5 * L1 + 0.5 * L2` for HEMIT and `L2` for ORION-CRC.
 
 ### ORION-CRC
 

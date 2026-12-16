@@ -23,6 +23,7 @@ from tqdm.auto import tqdm
 
 from diffvs.infer_diffusion_ft import decode_latents, encode_latents
 from diffvs.modeling import MarkerTokenEncoder
+from diffvs.single_step import load_stage2_timestep, single_step_latents
 
 
 def parse_args() -> argparse.Namespace:
@@ -38,8 +39,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--window-size", type=int, default=512)
     parser.add_argument("--stride", type=int, default=256)
-    parser.add_argument("--num-inference-steps", type=int, default=1)
-    parser.add_argument("--eta", type=float, default=0.0)
+    parser.add_argument("--timestep", type=int, default=None,
+                        help="Stage-2 timestep; defaults to the value saved with the checkpoint (999).")
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--skip-panels", action="store_true")
     return parser.parse_args()
@@ -56,15 +57,12 @@ def generate(
     unet: UNet2DConditionModel,
     scheduler: DDIMScheduler,
     marker_encoder: MarkerTokenEncoder,
-    eta: float,
+    timestep: int,
 ) -> torch.Tensor:
     source_latents = encode_latents(vae, source)
-    latents = torch.randn_like(source_latents)
     context = marker_encoder(marker_id)
-    for timestep in scheduler.timesteps:
-        model_input = torch.cat([latents, source_latents], dim=1)
-        noise_pred = unet(model_input, timestep, encoder_hidden_states=context, return_dict=False)[0]
-        latents = scheduler.step(noise_pred, timestep, latents, eta=eta).prev_sample
+    # One Diffusion-FT step: zeros in the target slot at the training timestep.
+    latents = single_step_latents(unet, scheduler, source_latents, context, timestep)
     return decode_latents(vae, latents)
 
 
@@ -96,7 +94,7 @@ def main() -> None:
     vae = AutoencoderKL.from_pretrained(args.pretrained_model, subfolder="vae").to(device).eval()
     unet = UNet2DConditionModel.from_pretrained(args.checkpoint_dir / "unet").to(device).eval()
     scheduler = DDIMScheduler.from_pretrained(args.pretrained_model, subfolder="scheduler")
-    scheduler.set_timesteps(args.num_inference_steps, device=device)
+    timestep = args.timestep if args.timestep is not None else load_stage2_timestep(args.checkpoint_dir)
     marker_encoder = MarkerTokenEncoder(marker_names, int(marker_ckpt["cross_attention_dim"]))
     marker_encoder.load_state_dict(marker_ckpt["state_dict"])
     marker_encoder.to(device).eval()
@@ -117,7 +115,7 @@ def main() -> None:
                 for x in range(0, width - args.window_size + 1, args.stride):
                     source = to_tensor(source_image.crop((x, y, x + args.window_size, y + args.window_size))).unsqueeze(0).to(device)
                     target = to_tensor(target_image.crop((x, y, x + args.window_size, y + args.window_size)))
-                    pred = generate(source, marker_id, vae, unet, scheduler, marker_encoder, args.eta)[0]
+                    pred = generate(source, marker_id, vae, unet, scheduler, marker_encoder, timestep)[0]
                     suffix = f"{stem}_y{y:04d}_x{x:04d}"
                     pred_path = prediction_dir / f"{suffix}.png"
                     to_pil_image(pred.cpu()).save(pred_path)
@@ -126,7 +124,10 @@ def main() -> None:
                         panel_path = panel_dir / f"{suffix}.png"
                         save_panel(source[0], target, pred, panel_path)
                     records.append({"sample_id": sample_id, "y": y, "x": x, "prediction_path": str(pred_path), "panel_path": str(panel_path) if panel_path else None})
-    (output_dir / "inference_manifest.json").write_text(json.dumps(records, indent=2))
+    (output_dir / "inference_manifest.json").write_text(json.dumps(
+        {"timestep": timestep, "window_size": args.window_size, "stride": args.stride, "records": records},
+        indent=2,
+    ))
 
 
 if __name__ == "__main__":

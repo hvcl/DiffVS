@@ -15,10 +15,12 @@ try:
     from .datasets import DEFAULT_ORION_MARKERS, build_dataset
     from .modeling import MarkerTokenEncoder
     from .checkpoints import resolve_checkpoint, is_class_embedding_checkpoint
+    from .single_step import load_stage2_timestep, single_step_latents
 except ImportError:
     from datasets import DEFAULT_ORION_MARKERS, build_dataset
     from modeling import MarkerTokenEncoder
     from checkpoints import resolve_checkpoint, is_class_embedding_checkpoint
+    from single_step import load_stage2_timestep, single_step_latents
 
 
 def parse_args(stage: int = 2) -> argparse.Namespace:
@@ -35,7 +37,9 @@ def parse_args(stage: int = 2) -> argparse.Namespace:
     parser.add_argument("--batch_size", type=int, default=1)
     parser.add_argument("--num_workers", type=int, default=2)
     parser.add_argument("--num_inference_steps", "--num-inference-steps", type=int, default=None)
-    parser.add_argument("--eta", type=float, default=0.0)
+    parser.add_argument("--eta", type=float, default=0.0, help="Unused for Stage 2 (single step).")
+    parser.add_argument("--timestep", type=int, default=None,
+                        help="Stage-2 timestep; defaults to the value saved with the checkpoint (999).")
     parser.add_argument("--seed", type=int, default=7)
     args = parser.parse_args()
     args.stage = stage
@@ -80,7 +84,9 @@ def main(stage: int = 2) -> None:
     if stage == 1:
         raise ValueError("The Stage-1 entry point supports the released projection-class checkpoints.")
     args.pretrained_model = args.pretrained_model or "stabilityai/stable-diffusion-2-1-base"
-    args.num_inference_steps = args.num_inference_steps or 1
+    if args.num_inference_steps not in (None, 1):
+        raise ValueError("Diffusion-FT (Stage 2) uses exactly one fixed-timestep prediction.")
+    timestep = args.timestep if args.timestep is not None else load_stage2_timestep(Path(args.checkpoint_dir))
     torch.manual_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     output_dir = Path(args.output_dir)
@@ -117,7 +123,6 @@ def main(stage: int = 2) -> None:
     unet.eval()
 
     marker_to_id = {name: idx for idx, name in enumerate(ckpt_markers)}
-    scheduler.set_timesteps(args.num_inference_steps, device=device)
     rows = []
 
     with torch.no_grad():
@@ -127,14 +132,11 @@ def main(stage: int = 2) -> None:
             marker_name_batch = batch["marker_name"]
             marker_ids = torch.tensor([marker_to_id[str(name)] for name in marker_name_batch], device=device)
             source_latents = encode_latents(vae, source)
-            latents = torch.randn_like(source_latents)
             context = marker_encoder(marker_ids)
-
-            for t in scheduler.timesteps:
-                model_input = torch.cat([latents, source_latents], dim=1)
-                noise_pred = unet(model_input, t, encoder_hidden_states=context, return_dict=False)[0]
-                latents = scheduler.step(noise_pred, t, latents, eta=args.eta).prev_sample
-
+            # Single Diffusion-FT step: zeros in the target slot at the training
+            # timestep (999), then x0 recovery. The previous code ran DDIM with
+            # set_timesteps(1) from random noise, which evaluates the UNet at t=1.
+            latents = single_step_latents(unet, scheduler, source_latents, context, timestep)
             pred = decode_latents(vae, latents)
             for i in range(pred.shape[0]):
                 marker = str(marker_name_batch[i])

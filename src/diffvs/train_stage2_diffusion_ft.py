@@ -16,9 +16,11 @@ from tqdm.auto import tqdm
 try:
     from .datasets import DEFAULT_ORION_MARKERS, build_dataset
     from .modeling import MarkerTokenEncoder, expand_unet_input_channels
+    from .single_step import STAGE2_CONFIG_NAME, single_step_latents
 except ImportError:
     from datasets import DEFAULT_ORION_MARKERS, build_dataset
     from modeling import MarkerTokenEncoder, expand_unet_input_channels
+    from single_step import STAGE2_CONFIG_NAME, single_step_latents
 
 
 def parse_args() -> argparse.Namespace:
@@ -61,23 +63,6 @@ def encode_latents(vae: AutoencoderKL, images: torch.Tensor) -> torch.Tensor:
 def decode_latents(vae: AutoencoderKL, latents: torch.Tensor) -> torch.Tensor:
     images = vae.decode(latents / vae.config.scaling_factor).sample
     return (images / 2.0 + 0.5).clamp(0, 1)
-
-
-def predict_x0(
-    scheduler: DDPMScheduler,
-    noisy_latents: torch.Tensor,
-    model_prediction: torch.Tensor,
-    timesteps: torch.Tensor,
-) -> torch.Tensor:
-    """Convert epsilon/v prediction to a clean latent prediction."""
-    alphas = scheduler.alphas_cumprod.to(device=noisy_latents.device, dtype=noisy_latents.dtype)
-    alpha_t = alphas[timesteps].view(-1, 1, 1, 1)
-    beta_t = 1.0 - alpha_t
-    if scheduler.config.prediction_type == "epsilon":
-        return (noisy_latents - beta_t.sqrt() * model_prediction) / alpha_t.sqrt()
-    if scheduler.config.prediction_type == "v_prediction":
-        return alpha_t.sqrt() * noisy_latents - beta_t.sqrt() * model_prediction
-    raise ValueError(f"Unsupported prediction type: {scheduler.config.prediction_type}")
 
 
 def main() -> None:
@@ -152,6 +137,7 @@ def main() -> None:
     config["markers"] = list(marker_names)
     config["stage"] = "stage2_diffusion_ft"
     config["model_variant"] = "marker-wise-diffusion-ft"
+    config["target_slot"] = "zeros"
     if accelerator.is_main_process:
         with open(Path(args.output_dir) / "config.json", "w", encoding="utf-8") as f:
             json.dump(config, f, indent=2)
@@ -173,28 +159,15 @@ def main() -> None:
                     source_latents = encode_latents(vae, source)
                     target_latents = encode_latents(vae, target)
 
-                noise = torch.randn_like(target_latents)
-                timesteps = torch.full(
-                    (target_latents.shape[0],),
-                    int(args.single_step_timestep),
-                    device=target_latents.device,
-                    dtype=torch.long,
-                )
-                noisy_target = noise_scheduler.add_noise(target_latents, noise, timesteps)
-                model_input = torch.cat([noisy_target, source_latents], dim=1)
+                # Diffusion-FT: zeros in the target slot at the fixed timestep, the
+                # same rule as inference. The target is used only in the image loss.
                 marker_context = marker_encoder(marker_ids)
-
-                model_prediction = unet(
-                    model_input,
-                    timesteps,
-                    encoder_hidden_states=marker_context,
-                    return_dict=False,
-                )[0]
-                predicted_latents = predict_x0(
+                predicted_latents = single_step_latents(
+                    unet,
                     noise_scheduler,
-                    noisy_target,
-                    model_prediction,
-                    timesteps,
+                    source_latents,
+                    marker_context,
+                    timestep=args.single_step_timestep,
                 )
                 predicted_images = decode_latents(vae, predicted_latents)
                 l2_loss = F.mse_loss(predicted_images.float(), target.float(), reduction="mean")
@@ -233,6 +206,17 @@ def main() -> None:
                 },
                 ckpt_dir / "marker_encoder.pt",
             )
+            with open(ckpt_dir / STAGE2_CONFIG_NAME, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "single_step_timestep": int(args.single_step_timestep),
+                        "target_slot": "zeros",
+                        "unet_input_order": ["target", "source"],
+                        "pretrained_model": args.pretrained_model,
+                    },
+                    f,
+                    indent=2,
+                )
 
     accelerator.end_training()
 

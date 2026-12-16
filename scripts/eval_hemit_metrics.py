@@ -1,24 +1,28 @@
 #!/usr/bin/env python3
-"""Pixel metrics (SSIM, Pearson R, PSNR) for HEMIT predictions, per marker.
+"""Per-marker pixel metrics (SSIM, Pearson R, PSNR) for HEMIT, paper protocol.
 
-Channel mapping. HEMIT label tiles store the three mIHC markers as RGB planes:
-plane 0 (R) = panCK, plane 1 (G) = CD3, plane 2 (B) = DAPI (nuclear). This
-matches the HEMIT marker metadata used by MIPHEI-ViT and the paper figures,
-where the raw RGB shows panCK in red, CD3 in green and DAPI in blue. DiffVS is
-trained on the label RGB as stored, so predictions have the same plane order.
-Metrics are reported in the paper column order: DAPI, CD3, panCK, Avg.
+Protocol (as used for the paper's HEMIT table):
+  1. ``infer_hemit_sliding_window.py`` predicts 512x512 windows with a
+     256-pixel stride on the 292 released 1024x1024 test tiles and saves each
+     window as a float array in [0, 1] (``.npy``, channels first).
+  2. The nine windows of each tile are blended into a 1024x1024 prediction
+     with a 2D Gaussian weight (sigma 1 on a [-1, 1] grid, peak 1).
+  3. For each tile and channel, with the label scaled to [0, 1]:
+       SSIM  skimage ``structural_similarity``, data_range = label max - min
+       R     ``np.corrcoef`` of the flattened channels
+       PSNR  skimage ``peak_signal_noise_ratio`` with data_range = 1
+     As in the original script, 1e-15 is added to pixel (0, 0) of both
+     channels before the metrics.
+  4. Metrics are averaged over tiles; Avg is the mean over the three channels.
 
-Protocol (paper HEMIT Table 1). Predictions come from
-``infer_hemit_sliding_window.py`` (512x512 windows, stride 256, on the 292
-released test tiles). For each window and marker, metrics are computed on
-uint8 intensities in [0, 255] and then averaged over all windows:
-  * SSIM: skimage ``structural_similarity`` with ``data_range`` set to the
-    target channel's max - min (as in the HEMIT dataset's evaluation script);
-    use ``--ssim-data-range 255`` for a fixed range.
-  * Pearson R: ``np.corrcoef`` of the flattened channels. Windows where either
-    channel is constant are skipped for R and counted in the summary.
-    Windows with an infinite PSNR (identical channels) are skipped likewise.
-  * PSNR: skimage ``peak_signal_noise_ratio`` with ``data_range=255``.
+Channel mapping. HEMIT label tiles are RGB files whose planes are
+R (0) = panCK, G (1) = CD3 and B (2) = DAPI; plane 2 is the nuclear stain.
+DiffVS predicts the label RGB as stored, so predictions use the same planes.
+The summary reports metrics per plane and per marker (DAPI, CD3, panCK).
+Note: the original evaluation script, adapted from the HEMIT dataset code,
+named the planes 0, 1, 2 as 'dapi', 'cd3', 'panck' when reading the label with
+PIL; its 'dapi' column is therefore plane 0 (panCK) and its 'panck' column is
+plane 2 (DAPI). Use ``--legacy-names`` to print that naming for comparison.
 """
 
 from __future__ import annotations
@@ -26,15 +30,17 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
 from skimage.metrics import peak_signal_noise_ratio, structural_similarity
 
-# Marker name -> RGB plane index in HEMIT label tiles (and DiffVS predictions).
-HEMIT_CHANNELS = {"DAPI": 2, "CD3": 1, "panCK": 0}
+PLANE_MARKER = {0: "panCK", 1: "CD3", 2: "DAPI"}
 MARKER_ORDER = ["DAPI", "CD3", "panCK"]
+LEGACY_NAMES = {0: "dapi", 1: "cd3", 2: "panck"}
+TINY = 1e-15
 
 
 def parse_args() -> argparse.Namespace:
@@ -43,95 +49,103 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--prediction-dir", type=Path, required=True,
                         help="Output directory of infer_hemit_sliding_window.py (with inference_manifest.json).")
     parser.add_argument("--output-dir", type=Path, default=None, help="Defaults to --prediction-dir.")
-    parser.add_argument("--window-size", type=int, default=512)
-    parser.add_argument("--ssim-data-range", choices=["target", "255"], default="target")
-    parser.add_argument("--max-windows", type=int, default=0, help="Debug: evaluate only the first N windows.")
+    parser.add_argument("--legacy-names", action="store_true",
+                        help="Also print the plane naming of the original script (plane 0 = 'dapi').")
     return parser.parse_args()
 
 
-def load_records(prediction_dir: Path) -> list[dict]:
-    manifest = json.loads((prediction_dir / "inference_manifest.json").read_text())
-    return manifest["records"] if isinstance(manifest, dict) else manifest
+def gaussian_mask(size: int, sigma: float = 1.0) -> np.ndarray:
+    x, y = np.meshgrid(np.linspace(-1, 1, size), np.linspace(-1, 1, size))
+    mask = np.exp(-(x * x + y * y) / (2.0 * sigma ** 2))
+    return mask / mask.max()
 
 
-def resolve(path_str: str, prediction_dir: Path) -> Path:
-    path = Path(path_str)
-    if path.exists():
-        return path
-    return prediction_dir / "predictions" / path.name
+def load_window(record: dict, prediction_dir: Path) -> np.ndarray:
+    """Return a window prediction as float CHW in [0, 1]."""
+    npy = record.get("prediction_npy")
+    if npy:
+        path = Path(npy)
+        if not path.exists():
+            path = prediction_dir / "predictions_npy" / path.name
+        return np.load(path).astype(np.float64)
+    path = Path(record["prediction_path"])
+    if not path.exists():
+        path = prediction_dir / "predictions" / path.name
+    return np.transpose(np.asarray(Image.open(path).convert("RGB")), (2, 0, 1)).astype(np.float64) / 255.0
 
 
-def channel_metrics(target: np.ndarray, pred: np.ndarray, ssim_range: str) -> dict[str, float]:
-    t = target.astype(np.float64)
-    p = pred.astype(np.float64)
-    data_range = float(t.max() - t.min()) if ssim_range == "target" else 255.0
-    ssim = structural_similarity(t, p, data_range=data_range) if data_range > 0 else float("nan")
-    if t.std() > 0 and p.std() > 0:
-        r = float(np.corrcoef(t.ravel(), p.ravel())[0, 1])
-    else:
-        r = float("nan")
-    psnr = peak_signal_noise_ratio(t, p, data_range=255.0) if np.any(t != p) else float("inf")
-    return {"ssim": float(ssim), "r": r, "psnr": float(psnr)}
+def stitch(records: list[dict], prediction_dir: Path, height: int, width: int) -> np.ndarray:
+    first = load_window(records[0], prediction_dir)
+    size = first.shape[-1]
+    mask = gaussian_mask(size)
+    out = np.zeros((3, height, width))
+    weight = np.zeros((height, width))
+    for rec in records:
+        y, x = int(rec["y"]), int(rec["x"])
+        win = load_window(rec, prediction_dir)
+        out[:, y:y + size, x:x + size] += win * mask
+        weight[y:y + size, x:x + size] += mask
+    return out / np.maximum(weight, TINY)
+
+
+def plane_metrics(gt: np.ndarray, pred: np.ndarray) -> dict[str, float]:
+    gt = gt.copy()
+    pred = pred.copy()
+    gt[0, 0] += TINY
+    pred[0, 0] += TINY
+    return {
+        "ssim": float(structural_similarity(gt, pred, data_range=gt.max() - gt.min())),
+        "r": float(np.corrcoef(gt.ravel(), pred.ravel())[0, 1]),
+        "psnr": float(peak_signal_noise_ratio(gt, pred, data_range=1.0)),
+    }
 
 
 def main() -> None:
     args = parse_args()
     output_dir = args.output_dir or args.prediction_dir
     output_dir.mkdir(parents=True, exist_ok=True)
-    records = load_records(args.prediction_dir)
-    if args.max_windows:
-        records = records[: args.max_windows]
-    if not records:
-        raise ValueError("No prediction records found.")
-
-    label_cache: dict[str, np.ndarray] = {}
-    rows = []
-    w = args.window_size
+    manifest = json.loads((args.prediction_dir / "inference_manifest.json").read_text())
+    records = manifest["records"] if isinstance(manifest, dict) else manifest
+    by_tile: dict[str, list[dict]] = defaultdict(list)
     for rec in records:
-        sample_id = rec["sample_id"]
-        if sample_id not in label_cache:
-            label_cache.clear()
-            label_cache[sample_id] = np.asarray(
-                Image.open(args.dataset_root / "test" / "label" / sample_id).convert("RGB"))
-        y, x = int(rec["y"]), int(rec["x"])
-        target = label_cache[sample_id][y:y + w, x:x + w]
-        pred = np.asarray(Image.open(resolve(rec["prediction_path"], args.prediction_dir)).convert("RGB"))
-        if pred.shape != target.shape:
-            raise ValueError(f"Shape mismatch for {sample_id} y={y} x={x}: {pred.shape} vs {target.shape}")
-        row = {"sample_id": sample_id, "y": y, "x": x}
-        for marker in MARKER_ORDER:
-            c = HEMIT_CHANNELS[marker]
-            for key, value in channel_metrics(target[..., c], pred[..., c], args.ssim_data_range).items():
-                row[f"{key}_{marker}"] = value
+        by_tile[rec["sample_id"]].append(rec)
+
+    rows = []
+    for sample_id, tile_records in by_tile.items():
+        gt = np.asarray(Image.open(args.dataset_root / "test" / "label" / sample_id).convert("RGB")).astype(np.float64) / 255.0
+        pred = stitch(tile_records, args.prediction_dir, gt.shape[0], gt.shape[1])
+        row = {"sample_id": sample_id, "num_windows": len(tile_records)}
+        for plane in range(3):
+            for key, value in plane_metrics(gt[..., plane], pred[plane]).items():
+                row[f"{key}_plane{plane}"] = value
         rows.append(row)
 
-    with open(output_dir / "hemit_window_metrics.csv", "w", newline="", encoding="utf-8") as f:
+    with open(output_dir / "hemit_tile_metrics.csv", "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
         writer.writeheader()
         writer.writerows(rows)
 
-    summary: dict[str, object] = {
-        "num_windows": len(rows),
-        "num_tiles": len({r["sample_id"] for r in rows}),
-        "channel_planes": HEMIT_CHANNELS,
-        "ssim_data_range": args.ssim_data_range,
-    }
+    summary: dict[str, object] = {"num_tiles": len(rows), "plane_marker": PLANE_MARKER}
     for key in ("ssim", "r", "psnr"):
-        per_marker = {}
-        for marker in MARKER_ORDER:
-            values = np.array([r[f"{key}_{marker}"] for r in rows], dtype=np.float64)
-            finite = np.isfinite(values)
-            per_marker[marker] = float(values[finite].mean()) if finite.any() else float("nan")
-            if (~finite).any():
-                summary[f"{key}_{marker}_skipped_windows"] = int((~finite).sum())
-        per_marker["Avg"] = float(np.mean([per_marker[m] for m in MARKER_ORDER]))
-        summary[key] = per_marker
+        planes = {p: float(np.mean([r[f"{key}_plane{p}"] for r in rows])) for p in range(3)}
+        summary[f"{key}_by_plane"] = planes
+        by_marker = {PLANE_MARKER[p]: v for p, v in planes.items()}
+        summary[key] = {m: by_marker[m] for m in MARKER_ORDER}
+        summary[key]["Avg"] = float(np.mean(list(planes.values())))
     (output_dir / "hemit_metrics_summary.json").write_text(json.dumps(summary, indent=2))
 
-    header = "          " + "".join(f"{m:>8}" for m in MARKER_ORDER + ["Avg"])
-    print(header)
-    for key, label in (("ssim", "SSIM"), ("r", "R"), ("psnr", "PSNR")):
-        print(f"{label:<10}" + "".join(f"{summary[key][m]:>8.3f}" for m in MARKER_ORDER + ["Avg"]))
+    def table(names: list[str], lookup) -> None:
+        print("          " + "".join(f"{n:>8}" for n in names + ["Avg"]))
+        for key, label in (("ssim", "SSIM"), ("r", "R"), ("psnr", "PSNR")):
+            vals = [lookup(key, n) for n in names] + [summary[key]["Avg"]]
+            print(f"{label:<10}" + "".join(f"{v:>8.3f}" for v in vals))
+
+    print(f"tiles: {len(rows)}  (markers: plane 2 = DAPI, plane 1 = CD3, plane 0 = panCK)")
+    table(MARKER_ORDER, lambda key, m: summary[key][m])
+    if args.legacy_names:
+        print("original-script naming (plane 0 = 'dapi', plane 2 = 'panck'):")
+        inv = {v: k for k, v in LEGACY_NAMES.items()}
+        table(["dapi", "cd3", "panck"], lambda key, n: summary[f"{key}_by_plane"][inv[n]])
 
 
 if __name__ == "__main__":

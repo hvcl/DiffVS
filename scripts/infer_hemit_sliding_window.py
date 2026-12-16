@@ -15,6 +15,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
+import numpy as np
 import torch
 from diffusers import AutoencoderKL, DDIMScheduler, UNet2DConditionModel
 from PIL import Image
@@ -85,7 +86,9 @@ def main() -> None:
     output_dir = args.output_dir
     prediction_dir = output_dir / "predictions"
     panel_dir = output_dir / "panels"
+    npy_dir = output_dir / "predictions_npy"
     prediction_dir.mkdir(parents=True, exist_ok=True)
+    npy_dir.mkdir(parents=True, exist_ok=True)
 
     marker_ckpt = torch.load(args.checkpoint_dir / "marker_encoder.pt", map_location="cpu")
     marker_names = list(marker_ckpt.get("markers", ["HEMIT"]))
@@ -119,11 +122,14 @@ def main() -> None:
                     suffix = f"{stem}_y{y:04d}_x{x:04d}"
                     pred_path = prediction_dir / f"{suffix}.png"
                     to_pil_image(pred.cpu()).save(pred_path)
+                    # Float window in [0, 1] (channels first) for eval_hemit_metrics.py.
+                    npy_path = npy_dir / f"{suffix}.npy"
+                    np.save(npy_path, pred.float().cpu().numpy())
                     panel_path = None
                     if not args.skip_panels:
                         panel_path = panel_dir / f"{suffix}.png"
                         save_panel(source[0], target, pred, panel_path)
-                    records.append({"sample_id": sample_id, "y": y, "x": x, "prediction_path": str(pred_path), "panel_path": str(panel_path) if panel_path else None})
+                    records.append({"sample_id": sample_id, "y": y, "x": x, "prediction_path": str(pred_path), "prediction_npy": str(npy_path), "panel_path": str(panel_path) if panel_path else None})
     (output_dir / "inference_manifest.json").write_text(json.dumps(
         {"timestep": timestep, "window_size": args.window_size, "stride": args.stride, "records": records},
         indent=2,

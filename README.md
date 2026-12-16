@@ -146,13 +146,15 @@ python scripts/eval_hemit_metrics.py \
   --prediction-dir ./outputs/hemit_paper_inference
 ```
 
-For each 512x512 window and marker, metrics are computed on uint8 intensities
-and averaged over all windows. SSIM uses skimage with `data_range` set to the
-target channel's max - min, following the HEMIT dataset's evaluation script;
-Pearson R uses the flattened channel; PSNR uses `data_range=255`. The script
-writes per-window values (`hemit_window_metrics.csv`) and a summary in the
-paper column order (`hemit_metrics_summary.json`).
-
+The script follows the protocol of the paper table. The nine 512x512 window
+predictions of each test tile (saved as float arrays in [0, 1]) are blended into
+a 1024x1024 prediction with a 2D Gaussian weight. For each tile and channel, with
+the label scaled to [0, 1], SSIM uses skimage with `data_range` set to the
+label channel's max - min, Pearson R uses the flattened channel, and PSNR uses
+`data_range=1`. Metrics are averaged over the 292 tiles, and Avg is the mean
+over the three channels. The script writes per-tile values
+(`hemit_tile_metrics.csv`) and a summary per plane and per marker
+(`hemit_metrics_summary.json`).
 ## Training
 
 The released code mirrors the two-stage procedure in the paper:

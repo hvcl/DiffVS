@@ -111,12 +111,16 @@ with a 512-pixel stride. For training, we sampled a paired random 512x512 crop
 from each 1024x1024 tile at every iteration, with synchronized horizontal flip
 and 90-degree rotation augmentation. The released HEMIT training loader and
 both HEMIT training launchers implement this protocol explicitly; the tiles are
-not resized before training.
+not resized before training. Training and validation use all tiles of the
+HEMIT `train` (3,717) and `val` (630) folders; the lists are in
+[`splits/hemit/`](splits/hemit/README.md).
 
 For the paper test protocol, we first removed overlap at the 1024x1024-tile
 level by retaining tiles whose two `_patch_<row>_<column>` indices were both
-even. We then excluded six empty tiles. The resulting 292 sample IDs, the six
-excluded IDs, and a script that reproduces the selection are provided in
+even, starting from the 941-tile test list used in the paper (the HEMIT `test`
+folder has 945 tiles). We then excluded six empty tiles. The resulting 292
+sample IDs, the base list, the six excluded IDs, and a script that reproduces
+the selection are provided in
 [`splits/hemit/`](splits/hemit/README.md). The dataset images are not included;
 they remain subject to the HEMIT dataset access terms.
 

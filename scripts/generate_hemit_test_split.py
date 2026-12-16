@@ -30,7 +30,12 @@ def patch_indices(name: str) -> tuple[int, int]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--all-test-ids", type=Path, required=True, help="One original 1024x1024 test filename per line.")
+    parser.add_argument(
+        "--all-test-ids",
+        type=Path,
+        default=Path(__file__).resolve().parents[1] / "splits" / "hemit" / "hemit_test_all_ids.txt",
+        help="One original 1024x1024 test filename per line (default: the released 941-tile list).",
+    )
     parser.add_argument("--output", type=Path, required=True, help="Output file containing the selected sample IDs.")
     parser.add_argument(
         "--excluded-ids",
